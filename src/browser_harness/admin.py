@@ -1,3 +1,5 @@
+import errno
+import hashlib
 import json
 import os
 import re
@@ -6,11 +8,11 @@ import subprocess
 import sys
 import time
 import urllib.request
+from contextlib import contextmanager
 from pathlib import Path
 
 from . import _ipc as ipc
-from . import auth
-from . import paths
+from . import auth, paths
 
 
 def _process_start_time(pid):
@@ -186,22 +188,31 @@ def daemon_alive(name=None):
     return ipc.ping(name or NAME, timeout=1.0)
 
 
-def daemon_browser_kind(name=None):
-    """'cloud' | 'cdp' | 'local' as self-reported by a live daemon, else None.
-
-    None covers unreachable daemons and pre-browser_kind daemons still running
-    from an older version."""
+def _daemon_browser_identity(name=None):
+    """Return a live daemon's browser kind and exact cloud id when available."""
     c = None
     try:
         c, token = ipc.connect(name or NAME, timeout=1.0)
         response = ipc.request(c, token, {"meta": "ping"})
         kind = response.get("browser_kind") if isinstance(response, dict) else None
-        return kind if kind in {"cloud", "cdp", "local"} else None
-    except (FileNotFoundError, ConnectionRefusedError, TimeoutError, socket.timeout, OSError, ValueError):
-        return None
+        kind = kind if kind in {"cloud", "cdp", "local"} else None
+        browser_id = response.get("remote_browser_id") if isinstance(response, dict) else None
+        if not isinstance(browser_id, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,256}", browser_id):
+            browser_id = None
+        return kind, browser_id if kind == "cloud" else None
+    except (FileNotFoundError, ConnectionRefusedError, TimeoutError, OSError, ValueError):
+        return None, None
     finally:
         if c:
             c.close()
+
+
+def daemon_browser_kind(name=None):
+    """'cloud' | 'cdp' | 'local' as self-reported by a live daemon, else None.
+
+    None covers unreachable daemons and pre-browser_kind daemons still running
+    from an older version."""
+    return _daemon_browser_identity(name)[0]
 
 
 def _daemon_endpoint_names():
@@ -340,6 +351,13 @@ def run_doctor_fix_snap():
 def ensure_daemon(wait=60.0, name=None, env=None):
     """Idempotent. Self-heals stale daemon, closed Chrome (launches it), cold
     Chrome, and missing Allow on chrome://inspect."""
+    daemon_name = name or NAME
+    with _remote_daemon_lifecycle_lock(daemon_name):
+        return _ensure_daemon_locked(wait=wait, name=daemon_name, env=env)
+
+
+def _ensure_daemon_locked(wait=60.0, name=None, env=None):
+    """ensure_daemon() implementation while the per-name lifecycle lock is held."""
     if daemon_alive(name):
         # Stale daemons accept connects AND reply to meta:* (pure Python) even when the
         # CDP WS to Chrome is dead — probe with a real CDP call and require "result".
@@ -353,7 +371,16 @@ def ensure_daemon(wait=60.0, name=None, env=None):
             except Exception:
                 pass
             if not last: time.sleep(0.5)
-        restart_daemon(name)
+        daemon_name = name or NAME
+        daemon_kind = daemon_browser_kind(daemon_name)
+        has_remote_recovery = _read_remote_browser_id(daemon_name) is not None
+        if daemon_kind == "cloud" or has_remote_recovery:
+            # A cloud daemon that cannot answer CDP may still own a billable
+            # browser. Use the durable cleanup path before replacing it; if
+            # both daemon and direct Cloud stop fail, leave it alive.
+            _stop_remote_daemon_locked(daemon_name)
+        else:
+            _restart_daemon_locked(daemon_name)
 
     import subprocess, sys
     local = _is_local_chrome_mode(env)
@@ -391,20 +418,20 @@ def ensure_daemon(wait=60.0, name=None, env=None):
             time.sleep(0.2)
         msg = _log_tail(name) or ""
         if local and msg.startswith("handshake-wait"):
-            restart_daemon(name)
+            _restart_daemon_locked(name)
             raise RuntimeError(
                 "permission-blocked: Chrome's Allow popup was not clicked in time -- wait for the user to click Allow, then retry."
             )
         if local and _needs_chrome_permission_popup(msg):
             print('browser-harness: Chrome is asking "Allow remote debugging?". Click Allow in Chrome, then retry browser work.', file=sys.stderr)
-            restart_daemon(name)
+            _restart_daemon_locked(name)
             raise RuntimeError(
                 "permission-blocked: wait for the user to click Allow in the Chrome permission popup before retrying."
             )
         if local and not launched_browser and _chrome_not_running(msg):
             # Chrome is closed — launch the browser and retry
             launched_browser = True
-            restart_daemon(name)
+            _restart_daemon_locked(name)
             if not _launch_browser():
                 raise RuntimeError(
                     "chrome-not-running: no supported browser is running and none could be launched -- ask the user to open Chrome, then retry."
@@ -421,11 +448,11 @@ def ensure_daemon(wait=60.0, name=None, env=None):
             if remote_debugging_user_enabled():
                 # chrome://inspect toggle is already on — connection died
                 print('browser-harness: Chrome is asking "Allow remote debugging?". Click Allow in Chrome, then retry browser work.', file=sys.stderr)
-                restart_daemon(name)
+                _restart_daemon_locked(name)
                 raise RuntimeError(
                     "permission-blocked: wait for the user to click Allow in the Chrome permission popup before retrying."
                 )
-            restart_daemon(name)
+            _restart_daemon_locked(name)
             _open_chrome_inspect_once()
             if remote_debugging_toggle_profiles():
                 # Toggle already ticked from a previous run, but Chrome 144+
@@ -441,21 +468,241 @@ def ensure_daemon(wait=60.0, name=None, env=None):
         raise RuntimeError(msg or f"daemon {name or NAME} didn't come up -- check {ipc.log_path(name or NAME)}")
 
 
+def require_existing_daemon(name=None):
+    """Require a healthy existing daemon without spawning or reconnecting.
+
+    Trusted orchestrators use this after they provision a scoped CDP transport.
+    Failing closed prevents a later CLI call from silently discovering a
+    different local Chrome when that orchestrator-owned daemon dies.
+    """
+    daemon_name = name or NAME
+    if not daemon_alive(daemon_name):
+        raise RuntimeError(f"required daemon {daemon_name!r} is not running")
+    try:
+        s, token = ipc.connect(daemon_name, timeout=3.0)
+        try:
+            resp = ipc.request(s, token, {"method": "Target.getTargets", "params": {}})
+        finally:
+            s.close()
+    except Exception as exc:
+        raise RuntimeError(f"required daemon {daemon_name!r} is unhealthy: {exc}") from exc
+    if not isinstance(resp, dict) or "result" not in resp:
+        raise RuntimeError(f"required daemon {daemon_name!r} failed its CDP health check")
+
+
+def _persist_remote_browser_id(name, browser_id):
+    if not isinstance(browser_id, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,256}", browser_id):
+        raise RuntimeError("Browser Use Cloud returned an invalid browser id")
+    state_path = ipc.remote_id_path(name)
+    pending_path = state_path.with_name(state_path.name + ".pending")
+    pending_complete = False
+    try:
+        fd = os.open(pending_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as state_file:
+            state_file.write(_encode_remote_browser_id(browser_id))
+            state_file.flush()
+            os.fsync(state_file.fileno())
+        pending_complete = True
+        if sys.platform != "win32":
+            os.chmod(pending_path, 0o600)
+        _fsync_directory(state_path.parent)
+        os.replace(pending_path, state_path)
+        _fsync_directory(state_path.parent)
+    except BaseException:
+        if not pending_complete:
+            try:
+                pending_path.unlink()
+                _fsync_directory(state_path.parent)
+            except BaseException:
+                pass
+        raise
+
+
+def _encode_remote_browser_id(browser_id):
+    if not isinstance(browser_id, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,256}", browser_id):
+        raise RuntimeError("Browser Use Cloud returned an invalid browser id")
+    digest = hashlib.sha256(f"browser-harness-remote-id-v1\0{browser_id}".encode()).hexdigest()
+    return json.dumps(
+        {"browser_id": browser_id, "sha256": digest, "version": 1},
+        separators=(",", ":"),
+        sort_keys=True,
+    ) + "\n"
+
+
+def _decode_remote_browser_id(raw, *, name, pending):
+    label = "pending remote browser recovery state" if pending else "remote browser recovery state"
+    try:
+        record = json.loads(raw)
+        browser_id = record["browser_id"]
+    except (json.JSONDecodeError, KeyError, TypeError):
+        raise RuntimeError(f"invalid {label} for daemon {name!r}") from None
+    if raw != _encode_remote_browser_id(browser_id):
+        raise RuntimeError(f"invalid {label} for daemon {name!r}")
+    return browser_id
+
+
+def _read_remote_browser_id(name):
+    state_path = ipc.remote_id_path(name)
+    try:
+        raw = state_path.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        pending_path = state_path.with_name(state_path.name + ".pending")
+        try:
+            raw = pending_path.read_text(encoding="utf-8")
+        except FileNotFoundError:
+            return None
+        browser_id = _decode_remote_browser_id(raw, name=name, pending=True)
+        os.replace(pending_path, state_path)
+        _fsync_directory(state_path.parent)
+        return browser_id
+    return _decode_remote_browser_id(raw, name=name, pending=False)
+
+
+def _clear_remote_browser_id(name):
+    state_path = ipc.remote_id_path(name)
+    removed = False
+    for candidate in (state_path, state_path.with_name(state_path.name + ".pending")):
+        try:
+            candidate.unlink()
+            removed = True
+        except FileNotFoundError:
+            pass
+    if removed:
+        _fsync_directory(state_path.parent)
+
+
+def _fsync_directory(directory):
+    """Persist a recovery-state rename/unlink across a host crash on POSIX."""
+    if sys.platform == "win32":
+        return
+    flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
+    fd = os.open(directory, flags)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+@contextmanager
+def _remote_daemon_lifecycle_lock(name):
+    """Serialize provisioning and cleanup for one daemon across processes."""
+    state_path = ipc.remote_id_path(name)
+    lock_path = state_path.with_name(state_path.name + ".lock")
+    fd = os.open(lock_path, os.O_RDWR | os.O_CREAT, 0o600)
+    locked = False
+    try:
+        if sys.platform == "win32":
+            import msvcrt
+
+            if os.fstat(fd).st_size == 0:
+                os.write(fd, b"\0")
+            while True:
+                os.lseek(fd, 0, os.SEEK_SET)
+                try:
+                    msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+                    break
+                except OSError as exc:
+                    if exc.errno not in {errno.EACCES, errno.EAGAIN, errno.EDEADLK}:
+                        raise
+                    time.sleep(0.05)
+        else:
+            import fcntl
+
+            fcntl.flock(fd, fcntl.LOCK_EX)
+        locked = True
+        yield
+    finally:
+        if locked:
+            if sys.platform == "win32":
+                import msvcrt
+
+                os.lseek(fd, 0, os.SEEK_SET)
+                msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+            else:
+                import fcntl
+
+                fcntl.flock(fd, fcntl.LOCK_UN)
+        os.close(fd)
+
+
 def stop_remote_daemon(name="remote"):
     """Stop a remote daemon and its backing Browser Use cloud browser.
 
     Triggers the daemon's clean shutdown, which PATCHes
     /browsers/{id} {"action":"stop"} so billing ends and any profile
     state in the session is persisted."""
+    with _remote_daemon_lifecycle_lock(name):
+        return _stop_remote_daemon_locked(name)
+
+
+def _stop_remote_daemon_locked(name):
     # restart_daemon is misnamed — it only stops the daemon (sends
     # shutdown, SIGTERMs if needed, unlinks socket+pid). It never
     # restarts anything on its own; a follow-up `browser-harness`
     # call would auto-spawn a fresh one via ensure_daemon(). That
     # "run-it-again-to-restart" workflow is why it was named that way.
-    restart_daemon(name)
+    if daemon_alive(name):
+        daemon_kind, daemon_browser_id = _daemon_browser_identity(name)
+        try:
+            persisted_browser_id = _read_remote_browser_id(name)
+        except RuntimeError:
+            # Preserve the established behavior for corrupt legacy state after
+            # a live daemon confirms a clean shutdown. There is no validated id
+            # that can be sent to Cloud safely.
+            persisted_browser_id = None
+        daemon_owns_persisted_browser = (
+            daemon_kind == "cloud"
+            and daemon_browser_id is not None
+            and daemon_browser_id == persisted_browser_id
+        )
+        try:
+            _restart_daemon_locked(name, require_clean=True)
+        except Exception as daemon_error:
+            # The daemon can die after the health probe or during the shutdown
+            # response. Recover through the durable cloud id instead of treating
+            # a missing/EOF response as proof that billing stopped.
+            cleanup_ids = []
+            if daemon_kind == "cloud" and daemon_browser_id:
+                cleanup_ids.append(daemon_browser_id)
+            if persisted_browser_id and persisted_browser_id not in cleanup_ids:
+                cleanup_ids.append(persisted_browser_id)
+            if not cleanup_ids:
+                raise
+            try:
+                for browser_id in cleanup_ids:
+                    _stop_cloud_browser(browser_id, strict=True)
+                _restart_daemon_locked(name)
+            except Exception as fallback_error:
+                raise ExceptionGroup(
+                    "daemon shutdown and fallback cloud-browser recovery both failed",
+                    [daemon_error, fallback_error],
+                )
+        else:
+            # A same-name local/CDP daemon, an older daemon without identity,
+            # or a cloud daemon for another id cannot own this recovery record.
+            # Stop the exact persisted resource before clearing its only handle.
+            if persisted_browser_id and not daemon_owns_persisted_browser:
+                _stop_cloud_browser(persisted_browser_id, strict=True)
+        _clear_remote_browser_id(name)
+        return
+
+    browser_id = _read_remote_browser_id(name)
+    if browser_id:
+        # The daemon may have crashed or been SIGKILLed. Its environment is
+        # gone, so use the private runtime state to stop the exact cloud browser.
+        _stop_cloud_browser(browser_id, strict=True)
+    _restart_daemon_locked(name)
+    _clear_remote_browser_id(name)
 
 
-def restart_daemon(name=None):
+def restart_daemon(name=None, require_clean=False):
+    """Stop one daemon while serialized with provisioning and recovery."""
+    daemon_name = name or NAME
+    with _remote_daemon_lifecycle_lock(daemon_name):
+        return _restart_daemon_locked(daemon_name, require_clean=require_clean)
+
+
+def _restart_daemon_locked(name, require_clean=False):
     """Best-effort daemon shutdown + socket/pid cleanup.
 
     Name is historical: callers typically follow this with another
@@ -469,7 +716,6 @@ def restart_daemon(name=None):
     """
     import signal
 
-    name = name or NAME
     pid_path = str(ipc.pid_path(name))
 
     # Two pieces of information are tracked separately:
@@ -482,6 +728,8 @@ def restart_daemon(name=None):
     #     while the process stayed alive.
     daemon_pid = ipc.identify(name, timeout=5.0)
     daemon_alive = daemon_pid is not None or ipc.ping(name, timeout=1.0)
+    if require_clean and not daemon_alive:
+        raise RuntimeError(f"daemon {name!r} is unavailable for required clean shutdown")
     # Snapshot the daemon's process start-time as a secondary identity check.
     # The IPC socket can disappear before the process exits (e.g. the shutdown
     # path tears down the socket and then waits on a slow remote `stop` PATCH),
@@ -492,12 +740,21 @@ def restart_daemon(name=None):
     daemon_start = _process_start_time(daemon_pid)
 
     if daemon_alive:
+        c = None
         try:
-            c, token = ipc.connect(name, timeout=5.0)
-            ipc.request(c, token, {"meta": "shutdown"})
-            c.close()
+            c, token = ipc.connect(name, timeout=50.0 if require_clean else 5.0)
+            response = ipc.request(c, token, {"meta": "shutdown"})
+            if require_clean and (not isinstance(response, dict) or response.get("ok") is not True):
+                error = response.get("error") if isinstance(response, dict) else None
+                raise RuntimeError(error or f"daemon {name!r} did not confirm clean shutdown")
         except Exception:
-            pass
+            if require_clean:
+                raise
+        finally:
+            if c is not None:
+                close = getattr(c, "close", None)
+                if close:
+                    close()
 
     if daemon_pid is not None:
         for _ in range(75):
@@ -544,13 +801,21 @@ def _browser_use(path, method, body=None):
     return json.loads(urllib.request.urlopen(req, timeout=60).read() or b"{}")
 
 
-def _stop_cloud_browser(browser_id):
+def _stop_cloud_browser(browser_id, strict=False):
     if not browser_id:
-        return
-    try:
-        _browser_use(f"/browsers/{browser_id}", "PATCH", {"action": "stop"})
-    except BaseException:
-        pass
+        return True
+    last_error = None
+    for attempt in range(3):
+        try:
+            _browser_use(f"/browsers/{browser_id}", "PATCH", {"action": "stop"})
+            return True
+        except BaseException as exc:
+            last_error = exc
+            if attempt < 2:
+                time.sleep(0.5 * (attempt + 1))
+    if strict:
+        raise RuntimeError(f"failed to stop remote browser {browser_id}: {last_error}")
+    return False
 
 
 def _cdp_ws_from_url(cdp_url):
@@ -581,6 +846,12 @@ def _show_live_url(url):
         print("(opened liveUrl in your default browser)", file=sys.stderr)
     except Exception as e:
         print(f"(couldn't auto-open: {e} — share the liveUrl with the user)", file=sys.stderr)
+
+
+def _should_show_remote_live_view():
+    """Whether Cloud provisioning should print and open its interactive live view."""
+    raw = os.environ.get("BH_OPEN_LIVE_URL")
+    return raw is None or raw.strip().lower() not in {"0", "false", "no", "off"}
 
 
 def list_cloud_profiles():
@@ -636,22 +907,44 @@ def start_remote_daemon(name="remote", profileName=None, **create_kwargs):
 
     Returns the full browser dict including `liveUrl`. Prints the liveUrl and
     auto-opens it locally when a GUI is detected, so the user can watch along."""
+    with _remote_daemon_lifecycle_lock(name):
+        browser = _start_remote_daemon_locked(name, profileName=profileName, **create_kwargs)
+    if _should_show_remote_live_view():
+        _show_live_url(browser.get("liveUrl"))
+    return browser
+
+
+def _start_remote_daemon_locked(name, profileName=None, **create_kwargs):
     if daemon_alive(name):
         raise RuntimeError(f"daemon {name!r} already alive -- restart_daemon({name!r}) first")
+    if _read_remote_browser_id(name):
+        raise RuntimeError(
+            f"remote browser cleanup is still pending for daemon {name!r} -- call stop_remote_daemon({name!r}) first"
+        )
     if profileName:
         if "profileId" in create_kwargs:
             raise RuntimeError("pass profileName OR profileId, not both")
         create_kwargs["profileId"] = _resolve_profile_name(profileName)
     browser = _browser_use("/browsers", "POST", create_kwargs)
     try:
-        ensure_daemon(
+        # Persist the exact billable resource before starting the daemon. Keep
+        # persistence in the same rollback boundary: a full disk or permission
+        # error must stop the browser we just created instead of orphaning it.
+        _persist_remote_browser_id(name, browser.get("id"))
+        _ensure_daemon_locked(
             name=name,
             env={"BU_CDP_WS": _cdp_ws_from_url(browser["cdpUrl"]), "BU_BROWSER_ID": browser["id"]},
         )
-    except BaseException:
-        _stop_cloud_browser(browser.get("id"))
+    except BaseException as start_error:
+        try:
+            _stop_cloud_browser(browser.get("id"), strict=True)
+        except BaseException as cleanup_error:
+            raise BaseExceptionGroup(
+                "remote daemon startup and cloud browser cleanup both failed",
+                [start_error, cleanup_error],
+            )
+        _clear_remote_browser_id(name)
         raise
-    _show_live_url(browser.get("liveUrl"))
     return browser
 
 
